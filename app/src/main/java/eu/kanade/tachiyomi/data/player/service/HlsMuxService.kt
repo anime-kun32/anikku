@@ -22,6 +22,7 @@ import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.ank.AMR
+import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.seconds
 
 // ANK -->
@@ -30,8 +31,12 @@ class HlsMuxService : Service() {
 
     // Loopback only, so nothing else on the network can reach it
     private class Server : NanoHTTPD("127.0.0.1", 0) {
-        override fun serve(session: IHTTPSession): Response =
-            CastProxy.serve(session, applicationGraph.networkHelper.client)
+        // A whole mp4 can stream through here for far longer than the app's usual call timeout
+        private val client by lazy {
+            applicationGraph.networkHelper.client.newBuilder().callTimeout(0, TimeUnit.SECONDS).build()
+        }
+
+        override fun serve(session: IHTTPSession): Response = CastProxy.serve(session, client)
     }
 
     private var server: Server? = null
@@ -85,7 +90,7 @@ class HlsMuxService : Service() {
 
     companion object {
         private const val ACTION_STOP = "eu.kanade.tachiyomi.HlsMuxService.STOP"
-        private const val NOTIFICATION_ID = -902
+        private const val NOTIFICATION_ID = -910
         private val origin = MutableStateFlow<String?>(null)
 
         /** Starts the server if needed and returns its address, or null if it couldn't start. */

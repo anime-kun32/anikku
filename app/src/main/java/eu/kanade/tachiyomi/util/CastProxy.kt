@@ -108,7 +108,11 @@ object CastProxy {
         val request = Request.Builder()
             .url(target.url)
             .headers(target.headers)
-            .apply { session.headers["range"]?.let { header("Range", it) } }
+            .apply {
+                // ANK: VLC asks for ranges, but playlists and subtitles get rewritten so they must be whole
+                val rewritten = target.toWebVtt || session.uri.endsWith(".m3u8")
+                if (!rewritten) session.headers["range"]?.let { header("Range", it) }
+            }
             .build()
         val upstream = try {
             client.newCall(request).execute()
@@ -127,7 +131,7 @@ object CastProxy {
             val text = upstream.use { it.body.string() }
             val finalUrl = upstream.request.url.toString()
             return NanoHTTPD.newFixedLengthResponse(
-                status,
+                Response.Status.OK,
                 "application/vnd.apple.mpegurl",
                 rewritePlaylist(
                     text,

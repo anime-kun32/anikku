@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import eu.kanade.domain.base.BasePreferences
@@ -15,10 +16,12 @@ import eu.kanade.domain.track.model.toDbTrack
 import eu.kanade.domain.track.service.DelayedTrackingUpdateJob
 import eu.kanade.domain.track.service.TrackPreferences
 import eu.kanade.domain.track.store.DelayedTrackingStore
+import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
 import eu.kanade.tachiyomi.data.connections.discord.PlayerData
 import eu.kanade.tachiyomi.data.download.DownloadManager
+import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.data.player.service.HlsMuxService
 import eu.kanade.tachiyomi.data.player.service.HttpServerService
 import eu.kanade.tachiyomi.data.track.TrackerManager
@@ -31,7 +34,9 @@ import eu.kanade.tachiyomi.ui.player.loader.HosterLoader
 import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
 import eu.kanade.tachiyomi.util.HlsMuxer
 import eu.kanade.tachiyomi.util.system.LocaleHelper
+import eu.kanade.tachiyomi.util.system.cancelNotification
 import eu.kanade.tachiyomi.util.system.isOnline
+import eu.kanade.tachiyomi.util.system.notify
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.async
@@ -59,6 +64,7 @@ import tachiyomi.source.local.LocalSource
 import uy.kohesive.injekt.api.get
 import java.io.File
 import java.util.Date
+import kotlin.coroutines.cancellation.CancellationException
 
 class ExternalIntents {
 
@@ -86,12 +92,42 @@ class ExternalIntents {
         episodeId: Long,
         chosenVideo: Video?,
     ): Intent? {
+        // ANK -->
+        return try {
+            buildExternalIntent(context, animeId, episodeId, chosenVideo)
+        } finally {
+            context.cancelNotification(ID_PROGRESS)
+        }
+    }
+
+    private fun showProgress(context: Context, step: Int, text: String) {
+        context.notify(ID_PROGRESS, Notifications.CHANNEL_HTTP_SERVER) {
+            setSmallIcon(R.drawable.ic_dns_24dp)
+            setContentTitle("Loading for external player")
+            setContentText(text)
+            setProgress(4, step, false)
+            setOngoing(true)
+            setOnlyAlertOnce(true)
+        }
+    }
+
+    private suspend fun buildExternalIntent(
+        context: Context,
+        animeId: Long,
+        episodeId: Long,
+        chosenVideo: Video?,
+    ): Intent? {
+        // ANK <--
         if (!initAnime(animeId, episodeId)) return null
+        context.cancelNotification(ID_FAILURE) // ANK
+        showProgress(context, 0, "Finding videos") // ANK
         val hosters = EpisodeLoader.getHosters(episode, anime, source)
 
         var video = chosenVideo
             ?: HosterLoader.getBestVideo(source, hosters)
             ?: throw Exception("Video list is empty")
+
+        showProgress(context, 1, "Resolving video") // ANK
 
         // ANK --> Resolve first: resolving can fill in the audio and subtitle tracks
         video = HosterLoader.getResolvedVideo(source, video)
@@ -106,7 +142,9 @@ class ExternalIntents {
             }
             video = video.copyHttpServer(port)
         }
+        showProgress(context, 2, "Preparing streams")
         video = muxForExternalPlayer(context, video)
+        showProgress(context, 3, "Opening player")
         // ANK <--
 
         val videoUrl = getVideoUrl(source, context, video) ?: return null
@@ -151,21 +189,48 @@ class ExternalIntents {
         val takesSubtitleExtras = playerPreferences.externalPlayerPreference().get() in
             setOf(MPV_PLAYER, MPV_KT, MPV_KT_PREVIEW, MX_PLAYER, MX_PLAYER_FREE, MX_PLAYER_PRO, JUST_PLAYER, NEXT_PLAYER)
         val embedSubtitles = !takesSubtitleExtras && video.subtitleTracks.isNotEmpty()
-        if (video.audioTracks.isEmpty() && !embedSubtitles) return video
         if (!video.videoUrl.startsWith("http")) return video
         // It casts to another device, which can't reach this one's loopback address
-        if (playerPreferences.externalPlayerPreference().get() == WEB_VIDEO_CASTER) return video
+        if (playerPreferences.externalPlayerPreference().get() in setOf(WEB_VIDEO_CASTER, MPV_REMOTE)) return video
 
-        val origin = HlsMuxService.start(context) ?: return video
+        val origin = HlsMuxService.start(context)
+        if (origin == null) {
+            showMuxFailure(context, "Local server didn't start")
+            return video
+        }
         val headers = video.headers ?: (source as? HttpSource)?.headers ?: Headers.headersOf()
         return withIOContext {
             try {
-                HlsMuxer.mux(video, headers, applicationGraph.networkHelper.client, origin, embedSubtitles)
+                HlsMuxer.mux(
+                    video,
+                    headers,
+                    applicationGraph.networkHelper.client,
+                    origin,
+                    embedSubtitles,
+                    onStep = { showProgress(context, 2, it) },
+                    onWarning = { showMuxFailure(context, it, "Some tracks were left out") },
+                )
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e) { "Failed to mux streams for the external player" }
-                null
+                if (e is CancellationException) throw e
+                showMuxFailure(context, e.message ?: e.javaClass.simpleName)
+                video
             }
-        } ?: video
+        }
+    }
+
+    /** Stays in the shade after the player opens, so the reason can still be read. */
+    private fun showMuxFailure(
+        context: Context,
+        reason: String,
+        title: String = "Proxy failed, sending original video",
+    ) {
+        context.notify(ID_FAILURE, Notifications.CHANNEL_HTTP_SERVER) {
+            setSmallIcon(R.drawable.ic_dns_24dp)
+            setContentTitle(title)
+            setContentText(reason)
+            setStyle(NotificationCompat.BigTextStyle().bigText(reason))
+        }
     }
     // ANK <--
 
@@ -686,6 +751,8 @@ const val MPV_PLAYER = "is.xyz.mpv"
 const val MX_PLAYER = "com.mxtech.videoplayer"
 const val MX_PLAYER_FREE = "com.mxtech.videoplayer.ad"
 const val MX_PLAYER_PRO = "com.mxtech.videoplayer.pro"
+private const val ID_PROGRESS = -911
+private const val ID_FAILURE = -912
 const val VLC_PLAYER = "org.videolan.vlc"
 const val MPV_KT = "live.mehiz.mpvkt"
 const val MPV_KT_PREVIEW = "live.mehiz.mpvkt.preview"

@@ -8,15 +8,15 @@ import okhttp3.Request
 
 // ANK -->
 /**
- * Hands an external player one URL for a video whose audio and subtitles are separate streams.
- * Everything goes through [CastProxy], so the player needs none of the source's headers.
+ * Gives an external player a local URL for a stream. Everything goes through [CastProxy], so the player
+ * needs none of the source's headers, and separate HLS audio and subtitles are joined into one playlist.
  */
 object HlsMuxer {
 
     private const val PLAYLIST_TYPE = "application/vnd.apple.mpegurl"
 
     /**
-     * Returns [video] pointing at [origin] (the local server), or null if it isn't HLS and can't be muxed.
+     * Returns [video] pointing at [origin] (the local server), and throws with the reason if it can't.
      * With [embedSubtitles] the subtitles also go into the playlist as WebVTT. Blocking.
      */
     fun mux(
@@ -25,23 +25,50 @@ object HlsMuxer {
         client: OkHttpClient,
         origin: String,
         embedSubtitles: Boolean,
-    ): Video? {
-        val (text, finalUrl) = fetch(client, video.videoUrl, headers) ?: return null
+        onStep: (String) -> Unit = {},
+        onWarning: (String) -> Unit = {},
+    ): Video {
+        onStep("Loading video playlist")
+        val (playlist, finalUrl) = fetch(client, video.videoUrl, headers, "Video")
+
+        // Originals (styled ASS included) for players that take subtitles as intent extras
+        val subtitleExtras = video.subtitleTracks.map {
+            val ext = it.url.substringBefore('?').substringAfterLast('.').lowercase()
+                .takeIf { e -> e in setOf("ass", "ssa", "srt", "vtt") }
+            it.copy(url = origin + CastProxy.register(it.url, headers, "sub.${ext ?: "vtt"}"))
+        }
+        fun proxied(url: String) = video.copy(
+            videoUrl = url,
+            headers = Headers.headersOf(),
+            subtitleTracks = subtitleExtras,
+            audioTracks = emptyList(),
+        )
+
+        // Not HLS (mp4, mkv...): proxy the file itself
+        if (playlist == null) {
+            if (video.audioTracks.isNotEmpty()) onWarning("Video isn't HLS, so external audio was left out")
+            val ext = finalUrl.substringBefore('?').substringAfterLast('.').lowercase()
+                .takeIf { it in setOf("mp4", "mkv", "webm") } ?: "mp4"
+            return proxied(origin + CastProxy.register(video.videoUrl, headers, "video.$ext"))
+        }
+        val text: String = playlist
         val isMaster = HlsText.isMaster(text)
         // Raw audio files can't be listed as HLS renditions
-        val audios = video.audioTracks.map { track ->
-            if (!isPlaylist(client, track.url, headers)) return null
+        val audios = video.audioTracks.mapIndexed { index, track ->
+            onStep("Checking audio ${index + 1} of ${video.audioTracks.size}")
+            checkNotNull(fetch(client, track.url, headers, "Audio").first) { "Audio isn't an HLS playlist" }
             HlsText.Rendition(track.lang, origin + CastProxy.register(track.url, headers, "audio.m3u8"))
         }
 
         val subtitles = if (!embedSubtitles || video.subtitleTracks.isEmpty()) {
             emptyList()
         } else {
+            onStep("Preparing subtitles")
             val seconds = if (isMaster) {
                 HlsText.firstVariant(text)
                     ?.let { finalUrl.toHttpUrl().resolve(it)?.toString() }
-                    ?.let { fetch(client, it, headers) }
-                    ?.let { HlsText.duration(it.first) } ?: 0.0
+                    ?.let { fetch(client, it, headers, "Video variant") }
+                    ?.first?.let { HlsText.duration(it) } ?: 0.0
             } else {
                 HlsText.duration(text)
             }
@@ -52,42 +79,31 @@ object HlsMuxer {
             }
         }
 
+        // Nothing to join: the playlist only needs proxying
+        if (audios.isEmpty() && subtitles.isEmpty()) {
+            return proxied(origin + CastProxy.register(video.videoUrl, headers, "video.m3u8"))
+        }
+
+        onStep("Building playlist")
         val videoPart = if (isMaster) {
             CastProxy.rewritePlaylist(text, finalUrl, headers, origin)
         } else {
             origin + CastProxy.register(video.videoUrl, headers, "video.m3u8")
         }
         val master = HlsText.master(videoPart, isMaster, audios, subtitles, video.bitrate ?: 8_000_000)
-
-        return video.copy(
-            videoUrl = origin + CastProxy.registerContent(master, PLAYLIST_TYPE, "master.m3u8"),
-            headers = Headers.headersOf(),
-            // Originals (styled ASS included) for players that take subtitles as intent extras
-            subtitleTracks = video.subtitleTracks.map {
-                val name = it.url.substringBefore('?').substringAfterLast('/')
-                val ext = name.substringAfterLast('.', "").lowercase().takeIf { e -> e in setOf("ass", "ssa", "srt", "vtt") }
-                it.copy(url = origin + CastProxy.register(it.url, headers, "sub.${ext ?: "vtt"}"))
-            },
-            audioTracks = emptyList(),
-        )
+        return proxied(origin + CastProxy.registerContent(master, PLAYLIST_TYPE, "master.m3u8"))
     }
 
-    private fun isPlaylist(client: OkHttpClient, url: String, headers: Headers): Boolean =
-        fetch(client, url, headers) != null
-
-    /** The playlist at [url] and its address after redirects, or null if it isn't a playlist. */
-    private fun fetch(client: OkHttpClient, url: String, headers: Headers): Pair<String, String>? {
-        if (!url.startsWith("http")) return null
-        return runCatching {
-            client.newCall(Request.Builder().url(url).headers(headers).build()).execute().use {
-                // Peek first, so a whole video file is never read into memory
-                if (!it.isSuccessful || !it.peekBody(16).string().removePrefix("\uFEFF").startsWith("#EXTM3U")) {
-                    null
-                } else {
-                    it.body.string() to it.request.url.toString()
-                }
-            }
-        }.getOrNull()
+    /** The playlist text (null if [url] is something else) and the address after redirects. */
+    private fun fetch(client: OkHttpClient, url: String, headers: Headers, what: String): Pair<String?, String> {
+        require(url.startsWith("http")) { "$what isn't a web stream" }
+        return client.newCall(Request.Builder().url(url).headers(headers).build()).execute().use {
+            check(it.isSuccessful) { "$what failed with HTTP ${it.code}" }
+            // Peek first, so a whole video file is never read into memory
+            val start = it.peekBody(64).string().removePrefix("\uFEFF").trimStart()
+            val text = if (start.startsWith("#EXTM3U")) it.body.string().removePrefix("\uFEFF").trimStart() else null
+            text to it.request.url.toString()
+        }
     }
 }
 // ANK <--
