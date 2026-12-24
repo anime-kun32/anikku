@@ -33,7 +33,10 @@ class HlsMuxService : Service() {
     private class Server : NanoHTTPD("127.0.0.1", 0) {
         // A whole mp4 can stream through here for far longer than the app's usual call timeout
         private val client by lazy {
-            applicationGraph.networkHelper.client.newBuilder().callTimeout(0, TimeUnit.SECONDS).build()
+            applicationGraph.networkHelper.client.newBuilder()
+                .readTimeout(90, TimeUnit.SECONDS)
+                .callTimeout(0, TimeUnit.SECONDS)
+                .build()
         }
 
         override fun serve(session: IHTTPSession): Response = CastProxy.serve(session, client)

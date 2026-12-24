@@ -64,6 +64,7 @@ import tachiyomi.source.local.LocalSource
 import uy.kohesive.injekt.api.get
 import java.io.File
 import java.util.Date
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.cancellation.CancellationException
 
 class ExternalIntents {
@@ -199,16 +200,23 @@ class ExternalIntents {
             return video
         }
         val headers = video.headers ?: (source as? HttpSource)?.headers ?: Headers.headersOf()
+        val warnings = mutableListOf<String>()
         return withIOContext {
             try {
                 HlsMuxer.mux(
                     video,
                     headers,
-                    applicationGraph.networkHelper.client,
+                    // Source proxies can take far longer than the default 30 seconds
+                    applicationGraph.networkHelper.client.newBuilder()
+                        .readTimeout(90, TimeUnit.SECONDS)
+                        .build(),
                     origin,
                     embedSubtitles,
                     onStep = { showProgress(context, 2, it) },
-                    onWarning = { showMuxFailure(context, it, "Some tracks were left out") },
+                    onWarning = {
+                        warnings += it
+                        showMuxFailure(context, warnings.joinToString("\n"), "Problems with some tracks")
+                    },
                 )
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e) { "Failed to mux streams for the external player" }

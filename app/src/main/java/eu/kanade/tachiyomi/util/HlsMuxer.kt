@@ -5,6 +5,7 @@ import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.InterruptedIOException
 
 // ANK -->
 /**
@@ -53,22 +54,38 @@ object HlsMuxer {
         }
         val text: String = playlist
         val isMaster = HlsText.isMaster(text)
-        // Raw audio files can't be listed as HLS renditions
-        val audios = video.audioTracks.mapIndexed { index, track ->
+        // Raw audio files can't be listed as HLS renditions. A broken track is dropped on its own
+        val audios = video.audioTracks.mapIndexedNotNull { index, track ->
             onStep("Checking audio ${index + 1} of ${video.audioTracks.size}")
-            checkNotNull(fetch(client, track.url, headers, "Audio").first) { "Audio isn't an HLS playlist" }
-            HlsText.Rendition(track.lang, origin + CastProxy.register(track.url, headers, "audio.m3u8"))
+            val failure = try {
+                if (fetch(client, track.url, headers, "Audio").first == null) "not an HLS playlist" else null
+            } catch (e: InterruptedIOException) {
+                // Slow isn't broken: keep the track, the player asks for it again anyway
+                onWarning("Audio '${track.lang}' is slow to answer, added it unchecked")
+                null
+            } catch (e: Exception) {
+                e.message ?: e.javaClass.simpleName
+            }
+            if (failure != null) {
+                onWarning("Audio '${track.lang}' left out: $failure")
+                null
+            } else {
+                HlsText.Rendition(track.lang, origin + CastProxy.register(track.url, headers, "audio.m3u8"))
+            }
         }
 
         val subtitles = if (!embedSubtitles || video.subtitleTracks.isEmpty()) {
             emptyList()
         } else {
             onStep("Preparing subtitles")
+            // Only sets the subtitle length, so a failure here isn't worth losing anything over
             val seconds = if (isMaster) {
-                HlsText.firstVariant(text)
-                    ?.let { finalUrl.toHttpUrl().resolve(it)?.toString() }
-                    ?.let { fetch(client, it, headers, "Video variant") }
-                    ?.first?.let { HlsText.duration(it) } ?: 0.0
+                runCatching {
+                    HlsText.firstVariant(text)
+                        ?.let { finalUrl.toHttpUrl().resolve(it)?.toString() }
+                        ?.let { fetch(client, it, headers, "Video variant").first }
+                        ?.let { HlsText.duration(it) }
+                }.getOrNull() ?: 0.0
             } else {
                 HlsText.duration(text)
             }
@@ -97,12 +114,23 @@ object HlsMuxer {
     /** The playlist text (null if [url] is something else) and the address after redirects. */
     private fun fetch(client: OkHttpClient, url: String, headers: Headers, what: String): Pair<String?, String> {
         require(url.startsWith("http")) { "$what isn't a web stream" }
-        return client.newCall(Request.Builder().url(url).headers(headers).build()).execute().use {
+        val request = Request.Builder().url(url).headers(headers).build()
+        fun attempt() = client.newCall(request).execute().use {
             check(it.isSuccessful) { "$what failed with HTTP ${it.code}" }
             // Peek first, so a whole video file is never read into memory
             val start = it.peekBody(64).string().removePrefix("\uFEFF").trimStart()
             val text = if (start.startsWith("#EXTM3U")) it.body.string().removePrefix("\uFEFF").trimStart() else null
             text to it.request.url.toString()
+        }
+        // Source proxies are often slow on the first hit and quick on the next
+        return try {
+            attempt()
+        } catch (e: InterruptedIOException) {
+            try {
+                attempt()
+            } catch (again: InterruptedIOException) {
+                throw InterruptedIOException("$what timed out twice").apply { initCause(again) }
+            }
         }
     }
 }
