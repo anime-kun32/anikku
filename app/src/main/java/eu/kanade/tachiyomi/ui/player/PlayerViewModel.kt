@@ -25,6 +25,7 @@ package eu.kanade.tachiyomi.ui.player
 import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.SystemClock
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
@@ -1006,6 +1007,11 @@ class PlayerViewModel(
         TrackRestore.keyOf(id, if (audio) "audio" else "sub", trackNodes, urls.map { it.data.url })
             ?.let { savedState[key] = it }
     }
+
+    /** When a stream segment last failed to load (elapsed realtime), 0 if none for this file. */
+    var segmentFailedAt = 0L
+
+    fun isStreamFailing() = segmentFailedAt != 0L && SystemClock.elapsedRealtime() - segmentFailedAt < 30_000
 
     /** The position the restored episode was left at, once; null for anything else. */
     fun takeRestoredPosition(): Long? = restoredPosition.also { restoredPosition = null }
@@ -2439,6 +2445,8 @@ class PlayerViewModel(
         // ANK <--
 
         if (isLoadingEpisode.value) return
+        // ANK: skipping over dead segments isn't watching, so don't save it or mark it seen
+        if (isStreamFailing()) return
         val currentEp = currentEpisode.value ?: return
         if (episodeId == -1L) return
         val dur = duration ?: return

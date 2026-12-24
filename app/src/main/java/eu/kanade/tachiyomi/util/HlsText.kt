@@ -1,0 +1,127 @@
+package eu.kanade.tachiyomi.util
+
+// ANK -->
+/** Pure text helpers that glue separate HLS video, audio and subtitle streams into one master playlist. */
+object HlsText {
+
+    data class Rendition(val name: String, val uri: String)
+
+    private val groupAttribute = Regex(""",(AUDIO|SUBTITLES)="[^"]*"""")
+    private val extInf = Regex("""^#EXTINF:\s*([0-9.]+)""")
+
+    fun isMaster(playlist: String) = "#EXT-X-STREAM-INF" in playlist
+
+    /** Total length in seconds of a media playlist. */
+    fun duration(playlist: String): Double = playlist.lineSequence()
+        .sumOf { extInf.find(it.trim())?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0 }
+
+    fun firstVariant(master: String): String? {
+        val lines = master.lines().map { it.trim() }
+        val start = lines.indexOfFirst { it.startsWith("#EXT-X-STREAM-INF") }
+        if (start < 0) return null
+        return lines.drop(start + 1).firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+    }
+
+    /**
+     * Builds the master playlist. [video] is either an already rewritten master playlist, or the
+     * URI of a single media playlist when [videoIsMaster] is false.
+     */
+    fun master(
+        video: String,
+        videoIsMaster: Boolean,
+        audios: List<Rendition>,
+        subtitles: List<Rendition>,
+        bandwidth: Int,
+    ): String {
+        val media = renditions("AUDIO", "aud", audios) + renditions("SUBTITLES", "sub", subtitles)
+        val groups = buildString {
+            if (audios.isNotEmpty()) append(",AUDIO=\"aud\"")
+            if (subtitles.isNotEmpty()) append(",SUBTITLES=\"sub\"")
+        }
+        if (!videoIsMaster) {
+            return (listOf("#EXTM3U") + media + "#EXT-X-STREAM-INF:BANDWIDTH=$bandwidth$groups" + video)
+                .joinToString("\n", postfix = "\n")
+        }
+        val lines = video.lines()
+            // The extension's audio tracks replace whatever the master listed
+            .filterNot { audios.isNotEmpty() && it.startsWith("#EXT-X-MEDIA:") && "TYPE=AUDIO" in it }
+            .map { line ->
+                if (!line.startsWith("#EXT-X-STREAM-INF")) return@map line
+                var out = line.trimEnd()
+                if (audios.isNotEmpty()) out = out.replace(Regex(""",AUDIO="[^"]*""""), "")
+                if (subtitles.isNotEmpty()) out = out.replace(Regex(""",SUBTITLES="[^"]*""""), "")
+                out + groups
+            }
+        return (listOf(lines.first()) + media + lines.drop(1)).joinToString("\n")
+    }
+
+    private fun renditions(type: String, group: String, list: List<Rendition>): List<String> {
+        val used = mutableSetOf<String>()
+        return list.mapIndexed { index, item ->
+            val clean = item.name.replace("\"", "'").replace("\n", " ").ifBlank { "Track ${index + 1}" }
+            var name = clean
+            var n = 2
+            while (!used.add(name)) name = "$clean ${n++}"
+            val default = if (index == 0) "YES" else "NO"
+            "#EXT-X-MEDIA:TYPE=$type,GROUP-ID=\"$group\",NAME=\"$name\",DEFAULT=$default," +
+                "AUTOSELECT=$default,URI=\"${item.uri}\""
+        }
+    }
+
+    fun subtitlePlaylist(uri: String, seconds: Double): String {
+        val length = if (seconds > 0) seconds else 36000.0
+        return "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:${length.toLong() + 1}\n" +
+            "#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:$length,\n$uri\n#EXT-X-ENDLIST\n"
+    }
+
+    /** Converts SRT or ASS/SSA to WebVTT, the only subtitle format HLS players reliably read. */
+    fun toWebVtt(text: String): String {
+        val source = text.removePrefix("\uFEFF").replace("\r\n", "\n")
+        return when {
+            source.startsWith("WEBVTT") -> source
+            "[Events]" in source -> assToVtt(source)
+            else -> "WEBVTT\n\n" + source.replace(Regex("""(\d{2}:\d{2}:\d{2}),(\d{3})"""), "$1.$2")
+        }
+    }
+
+    private fun assToVtt(source: String): String {
+        var format = listOf("layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text")
+        var inEvents = false
+        val cues = mutableListOf<Triple<Long, Long, String>>()
+        source.lineSequence().forEach { line ->
+            if (line.startsWith("[")) inEvents = line.trim() == "[Events]"
+            if (!inEvents) return@forEach
+            if (line.startsWith("Format:")) {
+                format = line.removePrefix("Format:").split(",").map { it.trim().lowercase() }
+            }
+            if (!line.startsWith("Dialogue:")) return@forEach
+            val fields = line.removePrefix("Dialogue:").trim().split(",", limit = format.size)
+            if (fields.size < format.size) return@forEach
+            val raw = fields[format.indexOf("text")]
+            // \p1 and up are vector drawings, not words
+            if (Regex("""\\p[1-9]""").containsMatchIn(raw)) return@forEach
+            val words = raw.replace(Regex("""\{[^}]*\}"""), "")
+                .replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+                .replace("&", "&amp;").replace("<", "&lt;")
+                .lines().filter { it.isNotBlank() }.joinToString("\n")
+            val start = assTime(fields[format.indexOf("start")]) ?: return@forEach
+            val end = assTime(fields[format.indexOf("end")]) ?: return@forEach
+            if (words.isNotEmpty()) cues += Triple(start, end, words)
+        }
+        return "WEBVTT\n\n" + cues.sortedBy { it.first }
+            .joinToString("") { (start, end, words) -> "${vttTime(start)} --> ${vttTime(end)}\n$words\n\n" }
+    }
+
+    private fun assTime(value: String): Long? {
+        val parts = value.trim().split(":")
+        if (parts.size != 3) return null
+        val hours = parts[0].toLongOrNull() ?: return null
+        val minutes = parts[1].toLongOrNull() ?: return null
+        val seconds = parts[2].toDoubleOrNull() ?: return null
+        return (hours * 3600 + minutes * 60) * 1000 + Math.round(seconds * 1000)
+    }
+
+    private fun vttTime(ms: Long) = listOf(ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60)
+        .joinToString(":") { it.toString().padStart(2, '0') } + "." + (ms % 1000).toString().padStart(3, '0')
+}
+// ANK <--

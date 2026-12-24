@@ -19,6 +19,7 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
 import eu.kanade.tachiyomi.data.connections.discord.PlayerData
 import eu.kanade.tachiyomi.data.download.DownloadManager
+import eu.kanade.tachiyomi.data.player.service.HlsMuxService
 import eu.kanade.tachiyomi.data.player.service.HttpServerService
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.di.applicationGraph
@@ -28,6 +29,7 @@ import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.player.loader.EpisodeLoader
 import eu.kanade.tachiyomi.ui.player.loader.HosterLoader
 import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
+import eu.kanade.tachiyomi.util.HlsMuxer
 import eu.kanade.tachiyomi.util.system.LocaleHelper
 import eu.kanade.tachiyomi.util.system.isOnline
 import eu.kanade.tachiyomi.util.system.toast
@@ -35,6 +37,7 @@ import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import logcat.LogPriority
+import okhttp3.Headers
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.lang.withUIContext
@@ -90,7 +93,11 @@ class ExternalIntents {
             ?: HosterLoader.getBestVideo(source, hosters)
             ?: throw Exception("Video list is empty")
 
-        // ANK --> The source's http server has to run for the other app (Aniyomi #2368)
+        // ANK --> Resolve first: resolving can fill in the audio and subtitle tracks
+        video = HosterLoader.getResolvedVideo(source, video)
+            ?: throw Exception("Video URL is empty.")
+
+        // The source's http server has to run for the other app (Aniyomi #2368)
         if (video.usesHttpServer()) {
             val (started, port) = HttpServerService.start(context, source.id)
             if (!started) {
@@ -99,6 +106,7 @@ class ExternalIntents {
             }
             video = video.copyHttpServer(port)
         }
+        video = muxForExternalPlayer(context, video)
         // ANK <--
 
         val videoUrl = getVideoUrl(source, context, video) ?: return null
@@ -133,6 +141,33 @@ class ExternalIntents {
             getIntentForPackage(pkgName, context, videoUrl, video)
         }
     }
+
+    // ANK -->
+    /**
+     * External players only take one video URL, so separate audio (and subtitles, for players that
+     * ignore the subtitle extras) are combined into one HLS playlist. Falls back to [video] as is.
+     */
+    private suspend fun muxForExternalPlayer(context: Context, video: Video): Video {
+        val takesSubtitleExtras = playerPreferences.externalPlayerPreference().get() in
+            setOf(MPV_PLAYER, MPV_KT, MPV_KT_PREVIEW, MX_PLAYER, MX_PLAYER_FREE, MX_PLAYER_PRO, JUST_PLAYER, NEXT_PLAYER)
+        val embedSubtitles = !takesSubtitleExtras && video.subtitleTracks.isNotEmpty()
+        if (video.audioTracks.isEmpty() && !embedSubtitles) return video
+        if (!video.videoUrl.startsWith("http")) return video
+        // It casts to another device, which can't reach this one's loopback address
+        if (playerPreferences.externalPlayerPreference().get() == WEB_VIDEO_CASTER) return video
+
+        val origin = HlsMuxService.start(context) ?: return video
+        val headers = video.headers ?: (source as? HttpSource)?.headers ?: Headers.headersOf()
+        return withIOContext {
+            try {
+                HlsMuxer.mux(video, headers, applicationGraph.networkHelper.client, origin, embedSubtitles)
+            } catch (e: Exception) {
+                logcat(LogPriority.ERROR, e) { "Failed to mux streams for the external player" }
+                null
+            }
+        } ?: video
+    }
+    // ANK <--
 
     suspend fun initAnime(animeId: Long, episodeId: Long): Boolean {
         anime = getAnime.await(animeId) ?: return false

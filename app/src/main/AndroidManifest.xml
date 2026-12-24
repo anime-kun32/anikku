@@ -286,6 +286,11 @@
         <!-- ANK -->
 
         <service
+            android:name=".data.player.service.HlsMuxService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service
             android:name=".util.LocalHttpServerService"
             android:exported="false" />
 

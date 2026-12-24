@@ -10,6 +10,7 @@ import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.core.os.bundleOf
@@ -349,6 +350,7 @@ class PlayerMediaHolder private constructor(
             Pair("aid", "no"),
         )
 
+        viewModel.segmentFailedAt = 0L // ANK
         mpv.command(
             "loadfile",
             url,
@@ -433,9 +435,16 @@ class PlayerMediaHolder private constructor(
                 host?.onPauseChanged(value)
                 updateDiscordRPC(exitingPlayer = false)
             }
-            "eof-reached" -> if (value && playerPreferences.autoplayEnabled().get()) {
-                viewModel.changeEpisode(previous = false, autoPlay = true)
+            // ANK -->
+            "eof-reached" -> if (value) {
+                if (isPrematureEnd()) {
+                    app.toast("Stream failed before the end")
+                    onPlaybackFailure()
+                } else if (playerPreferences.autoplayEnabled().get()) {
+                    viewModel.changeEpisode(previous = false, autoPlay = true)
+                }
             }
+            // ANK <--
         }
     }
 
@@ -477,16 +486,33 @@ class PlayerMediaHolder private constructor(
                 logcat(LogPriority.ERROR) { errorMessage }
                 app.toast(errorMessage)
 
-                viewModel.setCurrentVideoError()
-
-                if (playerPreferences.switchOnFailure().get()) {
-                    if (!viewModel.loadBestVideo()) closePlayer()
-                } else {
-                    viewModel.setIsStopped(true)
-                }
+                onPlaybackFailure()
             }
         }
     }
+
+    // ANK -->
+    internal fun onSegmentFailure() {
+        viewModel.segmentFailedAt = SystemClock.elapsedRealtime()
+    }
+
+    /** Whether "end of file" really means the stream broke: it stopped short, or segments were failing. */
+    private fun isPrematureEnd(): Boolean {
+        val duration = mpv.getPropertyDouble("duration") ?: return true
+        val position = mpv.getPropertyDouble("time-pos") ?: return true
+        return duration <= 0 || position < duration - 10 || viewModel.isStreamFailing()
+    }
+
+    private fun onPlaybackFailure() {
+        viewModel.setCurrentVideoError()
+
+        if (playerPreferences.switchOnFailure().get()) {
+            if (!viewModel.loadBestVideo()) closePlayer()
+        } else {
+            viewModel.setIsStopped(true)
+        }
+    }
+    // ANK <--
 
     internal fun onTrackLoadedFailure(url: String) {
         viewModel.onTrackLoadedFailure(url)
