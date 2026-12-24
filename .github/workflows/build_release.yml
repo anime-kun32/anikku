@@ -2,6 +2,7 @@ name: Release Builder
 # Build a stable release on a tag v* newly pushed
 
 on:
+  workflow_dispatch: 
   push:
     tags:
       - v*
