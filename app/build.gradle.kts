@@ -16,14 +16,19 @@ plugins {
 
 shortcutHelper.setFilePath("./shortcuts.xml")
 
+// CI sets VERSION_TAG from the release tag (v1.2.3); local builds use the fallback
+val releaseVersion = System.getenv("VERSION_TAG")?.removePrefix("v")
+    ?.takeIf { it.matches(Regex("""\d+\.\d{1,2}\.\d{1,2}""")) }
+    ?: "1.0.7"
+
 android {
     namespace = "eu.kanade.tachiyomi"
 
     defaultConfig {
         applicationId = "app.anikku.kns"
 
-        versionCode = 19
-        versionName = "0.2.11"
+        versionCode = releaseVersion.split(".").fold(0) { code, part -> code * 100 + part.toInt() }
+        versionName = releaseVersion
 
         buildConfigField("String", "COMMIT_COUNT", "\"${getCommitCount()}\"")
         buildConfigField("String", "COMMIT_SHA", "\"${getGitSha()}\"")
