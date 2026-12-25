@@ -5,6 +5,7 @@ import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
 import java.io.InterruptedIOException
 
 // ANK -->
@@ -78,20 +79,28 @@ object HlsMuxer {
             emptyList()
         } else {
             onStep("Preparing subtitles")
-            // Only sets the subtitle length, so a failure here isn't worth losing anything over
-            val seconds = if (isMaster) {
+            // Only needed for segment lengths, so a failure here isn't worth losing anything over
+            val mediaText = if (isMaster) {
                 runCatching {
                     HlsText.firstVariant(text)
                         ?.let { finalUrl.toHttpUrl().resolve(it)?.toString() }
                         ?.let { fetch(client, it, headers, "Video variant").first }
-                        ?.let { HlsText.duration(it) }
-                }.getOrNull() ?: 0.0
+                }.getOrNull().orEmpty()
             } else {
-                HlsText.duration(text)
+                text
             }
-            video.subtitleTracks.map { track ->
-                val vtt = origin + CastProxy.registerSubtitle(track.url, headers)
-                val playlist = HlsText.subtitlePlaylist(vtt, seconds)
+            val durations = HlsText.durations(mediaText).ifEmpty { listOf(36000.0) }
+            video.subtitleTracks.mapNotNull { track ->
+                val vtt = try {
+                    HlsText.toWebVtt(download(client, track.url, headers))
+                } catch (e: IOException) {
+                    onWarning("Subtitle ${track.lang} failed: ${e.message}")
+                    return@mapNotNull null
+                }
+                val uris = HlsText.segmentVtt(vtt, durations).map {
+                    origin + CastProxy.registerContent(it, "text/vtt; charset=utf-8", "sub.vtt")
+                }
+                val playlist = HlsText.subtitlePlaylist(uris, durations)
                 HlsText.Rendition(track.lang, origin + CastProxy.registerContent(playlist, PLAYLIST_TYPE, "subs.m3u8"))
             }
         }
@@ -110,6 +119,12 @@ object HlsMuxer {
         val master = HlsText.master(videoPart, isMaster, audios, subtitles, video.bitrate ?: 8_000_000)
         return proxied(origin + CastProxy.registerContent(master, PLAYLIST_TYPE, "master.m3u8"))
     }
+
+    private fun download(client: OkHttpClient, url: String, headers: Headers): String =
+        client.newCall(Request.Builder().url(url).headers(headers).build()).execute().use {
+            if (!it.isSuccessful) throw IOException("HTTP ${it.code}")
+            it.body.string()
+        }
 
     /** The playlist text (null if [url] is something else) and the address after redirects. */
     private fun fetch(client: OkHttpClient, url: String, headers: Headers, what: String): Pair<String?, String> {

@@ -68,10 +68,38 @@ object HlsText {
         }
     }
 
-    fun subtitlePlaylist(uri: String, seconds: Double): String {
-        val length = if (seconds > 0) seconds else 36000.0
-        return "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:${length.toLong() + 1}\n" +
-            "#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:$length,\n$uri\n#EXT-X-ENDLIST\n"
+    /** Segment lengths in seconds of a media playlist. */
+    fun durations(playlist: String): List<Double> = playlist.lineSequence()
+        .mapNotNull { extInf.find(it.trim())?.groupValues?.get(1)?.toDoubleOrNull() }
+        .toList()
+
+    private val cueTime = Regex("""((?:\d+:)?\d{2}:\d{2}\.\d{3})\s*-->\s*((?:\d+:)?\d{2}:\d{2}\.\d{3})""")
+
+    private fun seconds(time: String) = time.split(":").fold(0.0) { total, part -> total * 60 + part.toDouble() }
+
+    /**
+     * Cuts a WebVTT file into one file per segment length, so a player can seek in it. Cue times
+     * stay as they were.
+     */
+    fun segmentVtt(vtt: String, durations: List<Double>): List<String> {
+        val cues = vtt.replace("\r\n", "\n").split(Regex("\n{2,}")).mapNotNull { block ->
+            cueTime.find(block)?.let { Triple(seconds(it.groupValues[1]), seconds(it.groupValues[2]), block.trim()) }
+        }
+        val header = "WEBVTT\n\n"
+        var from = 0.0
+        return durations.mapIndexed { index, length ->
+            val to = if (index == durations.lastIndex) Double.MAX_VALUE else from + length
+            val body = cues.filter { it.first < to && it.second > from }.joinToString("") { it.third + "\n\n" }
+            from += length
+            header + body
+        }
+    }
+
+    fun subtitlePlaylist(uris: List<String>, durations: List<Double>): String {
+        val target = kotlin.math.ceil(durations.maxOrNull() ?: 6.0).toLong()
+        val segments = uris.indices.joinToString("") { "#EXTINF:${durations[it]},\n${uris[it]}\n" }
+        return "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:$target\n" +
+            "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n$segments#EXT-X-ENDLIST\n"
     }
 
     /** Converts SRT or ASS/SSA to WebVTT, the only subtitle format HLS players reliably read. */
