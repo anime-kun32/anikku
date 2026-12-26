@@ -457,7 +457,8 @@ class MainActivity : BaseActivity() {
                 // ANK --> Loads off the main thread, and leaving the screen must not lose the watch position
                 lifecycleScope.launch {
                     withContext(NonCancellable) {
-                        if (animeId != null && episodeId != null) {
+                        // The saved ids are only for a killed process: after that they're out of date
+                        if (ExternalIntents.externalIntents.animeId == null && animeId != null && episodeId != null) {
                             ExternalIntents.externalIntents.initAnime(animeId, episodeId)
                         }
 
