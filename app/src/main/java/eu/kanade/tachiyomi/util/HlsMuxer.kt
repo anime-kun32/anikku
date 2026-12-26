@@ -16,7 +16,6 @@ import java.io.InterruptedIOException
 object HlsMuxer {
     private const val SUBTITLE_SHIFT_MS = -1000L
 
-
     private const val PLAYLIST_TYPE = "application/vnd.apple.mpegurl"
 
     /**
