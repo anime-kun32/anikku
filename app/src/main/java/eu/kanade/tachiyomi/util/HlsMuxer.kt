@@ -14,6 +14,8 @@ import java.io.InterruptedIOException
  * needs none of the source's headers, and separate HLS audio and subtitles are joined into one playlist.
  */
 object HlsMuxer {
+    private const val SUBTITLE_SHIFT_MS = -1000L
+
 
     private const val PLAYLIST_TYPE = "application/vnd.apple.mpegurl"
 
@@ -33,11 +35,25 @@ object HlsMuxer {
         onStep("Loading video playlist")
         val (playlist, finalUrl) = fetch(client, video.videoUrl, headers, "Video")
 
+        // Fetched once and moved earlier: external players showed them late
+        val shifted = video.subtitleTracks.map { track ->
+            try {
+                track to HlsText.shift(download(client, track.url, headers), SUBTITLE_SHIFT_MS)
+            } catch (e: IOException) {
+                onWarning("Subtitle ${track.lang} failed: ${e.message}")
+                track to null
+            }
+        }
         // Originals (styled ASS included) for players that take subtitles as intent extras
-        val subtitleExtras = video.subtitleTracks.map {
-            val ext = it.url.substringBefore('?').substringAfterLast('.').lowercase()
-                .takeIf { e -> e in setOf("ass", "ssa", "srt", "vtt") }
-            it.copy(url = origin + CastProxy.register(it.url, headers, "sub.${ext ?: "vtt"}"))
+        val subtitleExtras = shifted.map { (track, text) ->
+            val ext = track.url.substringBefore('?').substringAfterLast('.').lowercase()
+                .takeIf { it in setOf("ass", "ssa", "srt", "vtt") } ?: "vtt"
+            val local = if (text != null) {
+                CastProxy.registerContent(text, "text/plain; charset=utf-8", "sub.$ext")
+            } else {
+                CastProxy.register(track.url, headers, "sub.$ext")
+            }
+            track.copy(url = origin + local)
         }
         fun proxied(url: String) = video.copy(
             videoUrl = url,
@@ -90,13 +106,9 @@ object HlsMuxer {
                 text
             }
             val durations = HlsText.durations(mediaText).ifEmpty { listOf(36000.0) }
-            video.subtitleTracks.mapNotNull { track ->
-                val vtt = try {
-                    HlsText.toWebVtt(download(client, track.url, headers))
-                } catch (e: IOException) {
-                    onWarning("Subtitle ${track.lang} failed: ${e.message}")
-                    return@mapNotNull null
-                }
+            shifted.mapNotNull { (track, source) ->
+                if (source == null) return@mapNotNull null
+                val vtt = HlsText.toWebVtt(source)
                 val uris = HlsText.segmentVtt(vtt, durations).map {
                     origin + CastProxy.registerContent(it, "text/vtt; charset=utf-8", "sub.vtt")
                 }

@@ -102,6 +102,30 @@ object HlsText {
             "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n$segments#EXT-X-ENDLIST\n"
     }
 
+    // SRT/VTT: (00:)00:00,000 and ASS/SSA: 0:00:00.00
+    private val stamp = Regex("""(?<![\d:])(?:(\d{1,2}):)?(\d{2}):(\d{2})([.,])(\d{2,3})(?!\d)""")
+    private val timingLine = Regex("""-->|^(Dialogue|Comment):""")
+
+    /** Moves every cue in an SRT, VTT or ASS/SSA file by [ms]; negative shows them sooner. */
+    fun shift(text: String, ms: Long): String = text.lines().joinToString("\n") { line ->
+        if (!timingLine.containsMatchIn(line)) return@joinToString line
+        // ASS has two timestamps before the dialogue text, which must be left alone
+        var left = 2
+        stamp.replace(line) { match ->
+            if (left-- <= 0) return@replace match.value
+            val (hours, minutes, seconds, separator, fraction) = match.destructured
+            val scale = if (fraction.length == 2) 10 else 1
+            val total = (hours.ifEmpty { "0" }.toLong() * 3600 + minutes.toLong() * 60 + seconds.toLong()) * 1000 +
+                fraction.toLong() * scale
+            val moved = (total + ms).coerceAtLeast(0)
+            val h = (moved / 3_600_000).toString().let { if (hours.length == 1) it else it.padStart(2, '0') }
+            val m = (moved / 60_000 % 60).toString().padStart(2, '0')
+            val s = (moved / 1000 % 60).toString().padStart(2, '0')
+            val f = (moved % 1000 / scale).toString().padStart(fraction.length, '0')
+            if (hours.isEmpty() && moved < 3_600_000) "$m:$s$separator$f" else "$h:$m:$s$separator$f"
+        }
+    }
+
     /** Converts SRT or ASS/SSA to WebVTT, the only subtitle format HLS players reliably read. */
     fun toWebVtt(text: String): String {
         val source = text.removePrefix("\uFEFF").replace("\r\n", "\n")
