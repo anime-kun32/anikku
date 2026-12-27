@@ -380,11 +380,11 @@ class MangaViewModel(
 
     // ANK -->
     /**
-     * A screen's lifecycle does not stop with the app. The process lifecycle covers that, and unlike
-     * the activity's it survives rotation, which this ViewModel also outlives.
+     * Only follows the app going to the background. The screen's lifecycle can't be used here: it is
+     * destroyed when the activity is recreated, while this ViewModel lives on and would stop updating.
      */
     private fun <T> Flow<T>.whileVisible(): Flow<T> {
-        return flowWithLifecycle(lifecycle).flowWithLifecycle(ProcessLifecycleOwner.get().lifecycle)
+        return flowWithLifecycle(ProcessLifecycleOwner.get().lifecycle)
     }
     // ANK <--
 
