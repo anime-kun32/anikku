@@ -38,7 +38,17 @@ class AnilistApi(val client: OkHttpClient, interceptor: AnilistInterceptor, priv
 
     private val authClient = client.newBuilder()
         .addInterceptor(interceptor)
-        .rateLimit(permits = 85, period = 1.minutes)
+        // AniList is capped at 30 requests a minute while degraded, not the documented 90
+        .rateLimit(permits = 25, period = 1.minutes)
+        // The cap is per IP, so it can still be hit: wait as long as asked, then try once more
+        .addInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            if (response.code != 429) return@addInterceptor response
+            val wait = response.header("Retry-After")?.toLongOrNull() ?: 60L
+            response.close()
+            Thread.sleep(wait.coerceIn(1L, 60L) * 1000)
+            chain.proceed(chain.request())
+        }
         .build()
 
     suspend fun addLibAnime(track: Track): Track {

@@ -9,8 +9,11 @@ import eu.kanade.tachiyomi.data.database.models.Track
 import eu.kanade.tachiyomi.data.track.model.TrackMangaMetadata
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.util.system.toast
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import logcat.LogPriority
 import okhttp3.OkHttpClient
 import tachiyomi.core.common.util.lang.withIOContext
@@ -79,14 +82,29 @@ abstract class BaseTracker(
         trackPreferences.setCredentials(this, username, password)
     }
 
+    private val registerQueue = Mutex()
+
     // AM -->
     override suspend fun register(item: Track, anime: Anime) {
         item.anime_id = anime.id
-        try {
-            addTracks.bind(this, item, anime)
-            // <-- AM
-        } catch (e: Throwable) {
-            withUIContext { deps.application.toast(e.message) }
+        // Adds run one at a time per tracker, so a burst of them doesn't trip its rate limit
+        registerQueue.withLock {
+            var attempt = 1
+            while (true) {
+                try {
+                    addTracks.bind(this, item, anime)
+                    // <-- AM
+                    withUIContext { deps.application.toast("Added to $name") }
+                    break
+                } catch (e: Exception) {
+                    // Binding looks the entry up first, so trying again can't add it twice
+                    if (attempt == MAX_ADD_ATTEMPTS) {
+                        withUIContext { deps.application.toast("Couldn't add to $name: ${e.message}") }
+                        break
+                    }
+                    delay(attempt++ * 3_000L)
+                }
+            }
         }
     }
 
@@ -151,5 +169,9 @@ abstract class BaseTracker(
             logcat(LogPriority.ERROR, e) { "Failed to update remote track data id=$id" }
             withUIContext { deps.application.toast(e.message) }
         }
+    }
+
+    private companion object {
+        const val MAX_ADD_ATTEMPTS = 3
     }
 }

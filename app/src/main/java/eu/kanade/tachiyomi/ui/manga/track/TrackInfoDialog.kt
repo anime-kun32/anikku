@@ -79,6 +79,8 @@ import eu.kanade.tachiyomi.util.system.openInBrowser
 import eu.kanade.tachiyomi.util.system.toast
 import exh.source.MERGED_SOURCE_ID
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -995,9 +997,10 @@ data class TrackerSearchScreen(
         }
 
         fun registerTracking(item: TrackSearch) {
-            viewModelScope.launchNonCancellable {
+            // NonCancellable as the parent: the screen closes straight away, which must not stop the add
+            viewModelScope.launch(NonCancellable + Dispatchers.IO) {
                 // AM -->
-                val anime = /* ANK --> */ getManga /* ANK <-- */.await(mangaId) ?: return@launchNonCancellable
+                val anime = /* ANK --> */ getManga /* ANK <-- */.await(mangaId) ?: return@launch
                 tracker.register(item, anime)
                 // <-- AM
             }
