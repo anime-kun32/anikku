@@ -49,8 +49,11 @@ fun CoroutineScope.launchUI(block: suspend CoroutineScope.() -> Unit): Job =
 fun CoroutineScope.launchIO(block: suspend CoroutineScope.() -> Unit): Job =
     launch(Dispatchers.IO, block = block)
 
+// ATOMIC: the block still runs if this scope is cancelled before it starts, such as when a
+// dialog saves something and closes in the same click
+@OptIn(DelicateCoroutinesApi::class)
 fun CoroutineScope.launchNonCancellable(block: suspend CoroutineScope.() -> Unit): Job =
-    launchIO { withContext(NonCancellable, block) }
+    launch(Dispatchers.IO, CoroutineStart.ATOMIC) { withContext(NonCancellable, block) }
 
 suspend fun <T> withUIContext(block: suspend CoroutineScope.() -> T) = withContext(
     Dispatchers.Main,
