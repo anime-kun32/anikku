@@ -14,8 +14,11 @@ import java.io.InterruptedIOException
  * needs none of the source's headers, and separate HLS audio and subtitles are joined into one playlist.
  */
 object HlsMuxer {
-    private const val SUBTITLE_SHIFT_MS = -1000L
+    // Only for subtitle files handed to the player on their own. The playlist is timed by timestamps instead
+    private const val SIDECAR_SHIFT_MS = -1000L
 
+    private const val MAX_TIMELINES = 30
+    private const val PTS_SEARCH_BYTES = 256 * 1024L
     private const val PLAYLIST_TYPE = "application/vnd.apple.mpegurl"
 
     /**
@@ -34,21 +37,22 @@ object HlsMuxer {
         onStep("Loading video playlist")
         val (playlist, finalUrl) = fetch(client, video.videoUrl, headers, "Video")
 
-        // Fetched once and moved earlier: external players showed them late
-        val shifted = video.subtitleTracks.map { track ->
+        // Fetched once, for both the sidecar files and the playlist
+        val sources = video.subtitleTracks.map { track ->
             try {
-                track to HlsText.shift(download(client, track.url, headers), SUBTITLE_SHIFT_MS)
+                track to download(client, track.url, headers)
             } catch (e: IOException) {
                 onWarning("Subtitle ${track.lang} failed: ${e.message}")
                 track to null
             }
         }
         // Originals (styled ASS included) for players that take subtitles as intent extras
-        val subtitleExtras = shifted.map { (track, text) ->
+        val subtitleExtras = sources.map { (track, text) ->
             val ext = track.url.substringBefore('?').substringAfterLast('.').lowercase()
                 .takeIf { it in setOf("ass", "ssa", "srt", "vtt") } ?: "vtt"
             val local = if (text != null) {
-                CastProxy.registerContent(text, "text/plain; charset=utf-8", "sub.$ext")
+                val moved = HlsText.shift(text, SIDECAR_SHIFT_MS)
+                CastProxy.registerContent(moved, "text/plain; charset=utf-8", "sub.$ext")
             } else {
                 CastProxy.register(track.url, headers, "sub.$ext")
             }
@@ -94,24 +98,25 @@ object HlsMuxer {
             emptyList()
         } else {
             onStep("Preparing subtitles")
-            // Only needed for segment lengths, so a failure here isn't worth losing anything over
-            val mediaText = if (isMaster) {
-                runCatching {
-                    HlsText.firstVariant(text)
-                        ?.let { finalUrl.toHttpUrl().resolve(it)?.toString() }
-                        ?.let { fetch(client, it, headers, "Video variant").first }
-                }.getOrNull().orEmpty()
-            } else {
-                text
-            }
-            val durations = HlsText.durations(mediaText).ifEmpty { listOf(36000.0) }
-            shifted.mapNotNull { (track, source) ->
+            // Only needed for timing, so a failure here isn't worth losing anything over
+            val media = runCatching {
+                if (isMaster) {
+                    val variant = HlsText.firstVariant(text)?.let { finalUrl.toHttpUrl().resolve(it) }
+                    variant?.let { fetch(client, it.toString(), headers, "Video variant") }
+                } else {
+                    text to finalUrl
+                }
+            }.getOrNull()
+            val playlistText = media?.first.orEmpty()
+            val segments = HlsText.segments(playlistText)
+                .ifEmpty { listOf(HlsText.Segment("", 36000.0, false)) }
+            val startPts = media?.let { startPts(client, playlistText, it.second, segments, headers) }.orEmpty()
+            sources.mapNotNull { (track, source) ->
                 if (source == null) return@mapNotNull null
-                val vtt = HlsText.toWebVtt(source)
-                val uris = HlsText.segmentVtt(vtt, durations).map {
+                val uris = HlsText.segmentVtt(HlsText.toWebVtt(source), segments, startPts).map {
                     origin + CastProxy.registerContent(it, "text/vtt; charset=utf-8", "sub.vtt")
                 }
-                val playlist = HlsText.subtitlePlaylist(uris, durations)
+                val playlist = HlsText.subtitlePlaylist(uris, segments)
                 HlsText.Rendition(track.lang, origin + CastProxy.registerContent(playlist, PLAYLIST_TYPE, "subs.m3u8"))
             }
         }
@@ -136,6 +141,33 @@ object HlsMuxer {
             if (!it.isSuccessful) throw IOException("HTTP ${it.code}")
             it.body.string()
         }
+
+    /**
+     * The first video timestamp of each timeline, by segment index. Empty if any can't be read (fMP4,
+     * encrypted segments), as mapping only some of them would put the rest out of step.
+     */
+    private fun startPts(
+        client: OkHttpClient,
+        playlist: String,
+        url: String,
+        segments: List<HlsText.Segment>,
+        headers: Headers,
+    ): Map<Int, Long> {
+        val starts = HlsText.timelineStarts(segments)
+        val encrypted = playlist.lineSequence().any { it.startsWith("#EXT-X-KEY") && "METHOD=NONE" !in it }
+        val sliced = "#EXT-X-BYTERANGE" in playlist && starts.size > 1
+        if (encrypted || sliced || "#EXT-X-MAP" in playlist || starts.size > MAX_TIMELINES) return emptyMap()
+        val found = starts.mapNotNull { index ->
+            runCatching {
+                val segment = checkNotNull(url.toHttpUrl().resolve(segments[index].uri))
+                client.newCall(Request.Builder().url(segment).headers(headers).build()).execute().use {
+                    check(it.isSuccessful)
+                    HlsText.firstVideoPts(it.peekBody(PTS_SEARCH_BYTES).bytes())
+                }
+            }.getOrNull()?.let { index to it }
+        }
+        return if (found.size == starts.size) found.toMap() else emptyMap()
+    }
 
     /** The playlist text (null if [url] is something else) and the address after redirects. */
     private fun fetch(client: OkHttpClient, url: String, headers: Headers, what: String): Pair<String?, String> {

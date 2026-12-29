@@ -68,38 +68,96 @@ object HlsText {
         }
     }
 
-    /** Segment lengths in seconds of a media playlist. */
-    fun durations(playlist: String): List<Double> = playlist.lineSequence()
-        .mapNotNull { extInf.find(it.trim())?.groupValues?.get(1)?.toDoubleOrNull() }
-        .toList()
+    data class Segment(val uri: String, val duration: Double, val discontinuity: Boolean)
+
+    /** The segments of a media playlist. */
+    fun segments(playlist: String): List<Segment> {
+        var duration: Double? = null
+        var discontinuity = false
+        val result = mutableListOf<Segment>()
+        playlist.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.forEach { line ->
+            when {
+                line == "#EXT-X-DISCONTINUITY" -> discontinuity = true
+                line.startsWith("#EXTINF") -> duration = extInf.find(line)?.groupValues?.get(1)?.toDoubleOrNull()
+                !line.startsWith("#") -> {
+                    duration?.let { result += Segment(line, it, discontinuity) }
+                    duration = null
+                    discontinuity = false
+                }
+            }
+        }
+        return result
+    }
+
+    /** Segments where the video's timestamps start over: the first one, and each one after a discontinuity. */
+    fun timelineStarts(segments: List<Segment>): List<Int> =
+        segments.indices.filter { it == 0 || segments[it].discontinuity }
 
     private val cueTime = Regex("""((?:\d+:)?\d{2}:\d{2}\.\d{3})\s*-->\s*((?:\d+:)?\d{2}:\d{2}\.\d{3})""")
 
     private fun seconds(time: String) = time.split(":").fold(0.0) { total, part -> total * 60 + part.toDouble() }
 
     /**
-     * Cuts a WebVTT file into one file per segment length, so a player can seek in it. Cue times
-     * stay as they were.
+     * Cuts a WebVTT file into one file per video segment. Each holds every cue shown during it, with
+     * the cue's full original times, as RFC 8216 section 3.5 requires.
+     *
+     * [startPts] has the first video timestamp of each timeline in [timelineStarts]. Each file then
+     * says which of those timestamps its timeline begins at. Without it players assume zero.
      */
-    fun segmentVtt(vtt: String, durations: List<Double>): List<String> {
+    fun segmentVtt(vtt: String, segments: List<Segment>, startPts: Map<Int, Long> = emptyMap()): List<String> {
         val cues = vtt.replace("\r\n", "\n").split(Regex("\n{2,}")).mapNotNull { block ->
             cueTime.find(block)?.let { Triple(seconds(it.groupValues[1]), seconds(it.groupValues[2]), block.trim()) }
         }
-        val header = "WEBVTT\n\n"
         var from = 0.0
-        return durations.mapIndexed { index, length ->
-            val to = if (index == durations.lastIndex) Double.MAX_VALUE else from + length
-            val body = cues.filter { it.first < to && it.second > from }.joinToString("") { it.third + "\n\n" }
-            from += length
-            header + body
+        var header = "WEBVTT\n\n"
+        return segments.mapIndexed { index, segment ->
+            startPts[index]?.let {
+                header = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:$it,LOCAL:${clock(from)}\n\n"
+            }
+            val start = from
+            from += segment.duration
+            val to = if (index == segments.lastIndex) Double.MAX_VALUE else from
+            header + cues.filter { it.first < to && it.second > start }.joinToString("") { it.third + "\n\n" }
         }
     }
 
-    fun subtitlePlaylist(uris: List<String>, durations: List<Double>): String {
-        val target = kotlin.math.ceil(durations.maxOrNull() ?: 6.0).toLong()
-        val segments = uris.indices.joinToString("") { "#EXTINF:${durations[it]},\n${uris[it]}\n" }
+    private fun clock(seconds: Double): String {
+        val ms = kotlin.math.round(seconds * 1000).toLong()
+        return listOf(ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60)
+            .joinToString(":") { it.toString().padStart(2, '0') } + "." + (ms % 1000).toString().padStart(3, '0')
+    }
+
+    /** A playlist with the same segment lengths and discontinuities as the video's. */
+    fun subtitlePlaylist(uris: List<String>, segments: List<Segment>): String {
+        val target = kotlin.math.ceil(segments.maxOfOrNull { it.duration } ?: 6.0).toLong()
+        val body = uris.indices.joinToString("") {
+            val gap = if (segments[it].discontinuity) "#EXT-X-DISCONTINUITY\n" else ""
+            "$gap#EXTINF:${segments[it].duration},\n${uris[it]}\n"
+        }
         return "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:$target\n" +
-            "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n$segments#EXT-X-ENDLIST\n"
+            "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n$body#EXT-X-ENDLIST\n"
+    }
+
+    /** First video timestamp in the start of an MPEG-TS segment, or null if it isn't readable TS. */
+    fun firstVideoPts(data: ByteArray): Long? {
+        fun at(i: Int) = data[i].toInt() and 0xFF
+        // Some hosts put junk (a fake image header) before the first packet
+        var packet = (0 until data.size - 376).firstOrNull {
+            at(it) == 0x47 && at(it + 188) == 0x47 && at(it + 376) == 0x47
+        } ?: return null
+        while (packet + 188 <= data.size) {
+            var p = packet + 4
+            if (at(packet + 3) and 0x20 != 0) p += 1 + at(packet + 4)
+            val startsPes = at(packet + 1) and 0x40 != 0 && p + 14 <= packet + 188 &&
+                at(p) == 0 && at(p + 1) == 0 && at(p + 2) == 1
+            if (startsPes && at(p + 3) in 0xE0..0xEF && at(p + 7) and 0x80 != 0) {
+                return ((at(p + 9) shr 1 and 7).toLong() shl 30) or (at(p + 10).toLong() shl 22) or
+                    ((at(p + 11) shr 1).toLong() shl 15) or (at(p + 12).toLong() shl 7) or
+                    (at(p + 13) shr 1).toLong()
+            }
+            packet += 188
+        }
+        return null
     }
 
     // SRT/VTT: (00:)00:00,000 and ASS/SSA: 0:00:00.00
