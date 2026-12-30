@@ -107,6 +107,8 @@ import eu.kanade.tachiyomi.ui.more.NewUpdateScreen
 import eu.kanade.tachiyomi.ui.more.OnboardingScreen
 import eu.kanade.tachiyomi.ui.more.WhatsNewScreen
 import eu.kanade.tachiyomi.ui.player.ExternalIntents
+import eu.kanade.tachiyomi.ui.player.ExternalPlayerSheet
+import eu.kanade.tachiyomi.ui.player.ExternalPlayerSheetHost
 import eu.kanade.tachiyomi.ui.player.PlayerActivity
 import eu.kanade.tachiyomi.util.system.dpToPx
 import eu.kanade.tachiyomi.util.system.isNavigationBarNeedsScrim
@@ -217,6 +219,8 @@ class MainActivity : BaseActivity() {
         }
 
         setComposeContent {
+            ExternalPlayerSheetHost()
+
             val context = LocalContext.current
 
             var incognito by remember { mutableStateOf(getIncognitoState.await(null)) }
@@ -450,6 +454,7 @@ class MainActivity : BaseActivity() {
         externalPlayerResult = registerForActivityResult(
             ActivityResultContracts.StartActivityForResult(),
         ) { result: ActivityResult ->
+            ExternalPlayerSheet.returned()
             if (result.resultCode == RESULT_OK) {
                 val animeId = savedInstanceState?.getLong(SAVED_STATE_ANIME_KEY)
                 val episodeId = savedInstanceState?.getLong(SAVED_STATE_EPISODE_KEY)
@@ -749,6 +754,10 @@ class MainActivity : BaseActivity() {
 
         private var externalPlayerResult: ActivityResultLauncher<Intent>? = null
 
+        fun launchExternalPlayer(intent: Intent) {
+            externalPlayerResult?.launch(intent)
+        }
+
         suspend fun startPlayerActivity(
             context: Context,
             animeId: Long,
@@ -759,7 +768,9 @@ class MainActivity : BaseActivity() {
             videoIndex: Int = -1,
             hosterList: List<Hoster>? = null,
         ) {
-            if (extPlayer) {
+            if (extPlayer && video == null) {
+                ExternalPlayerSheet.open(context.applicationContext, animeId, episodeId)
+            } else if (extPlayer) {
                 val intent = try {
                     ExternalIntents.newIntent(context, animeId, episodeId, video)
                 } catch (e: Exception) {

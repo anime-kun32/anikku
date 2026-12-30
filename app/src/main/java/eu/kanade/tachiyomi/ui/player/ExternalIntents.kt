@@ -29,6 +29,7 @@ import eu.kanade.tachiyomi.di.applicationGraph
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.isNsfw
 import eu.kanade.tachiyomi.source.online.HttpSource
+import eu.kanade.tachiyomi.ui.player.controls.components.sheets.HosterState
 import eu.kanade.tachiyomi.ui.player.loader.EpisodeLoader
 import eu.kanade.tachiyomi.ui.player.loader.HosterLoader
 import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
@@ -101,7 +102,18 @@ class ExternalIntents {
         }
     }
 
+    /** Every video of every hoster, labelled for the quality sheet. */
+    suspend fun listVideos(animeId: Long, episodeId: Long): List<Video> {
+        if (!initAnime(animeId, episodeId)) return emptyList()
+        val hosters = EpisodeLoader.getHosters(episode, anime, source)
+        return hosters.flatMap { hoster ->
+            val state = EpisodeLoader.loadHosterVideos(source, hoster, force = true)
+            (state as? HosterState.Ready)?.videoList.orEmpty()
+        }
+    }
+
     private fun showProgress(context: Context, step: Int, text: String) {
+        ExternalPlayerSheet.step(text)
         context.notify(ID_PROGRESS, Notifications.CHANNEL_HTTP_SERVER) {
             setSmallIcon(R.drawable.ic_dns_24dp)
             setContentTitle("Loading for external player")
