@@ -49,11 +49,10 @@ class HlsTextTest {
     }
 
     @Test
-    fun `playlist cues are unshifted and sidecar cues can be shifted`() {
+    fun `converted cues keep their times`() {
         val source = "1\n00:00:05,000 --> 00:00:07,000\nA\n"
         val converted = HlsText.toWebVtt(source)
         assertEquals(true, "00:00:05.000 --> 00:00:07.000" in HlsText.segmentVtt(converted, listOf(six)).single())
-        assertEquals(true, "00:00:04,000 --> 00:00:06,000" in HlsText.shift(source, -1000))
     }
 
     @Test

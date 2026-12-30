@@ -14,9 +14,6 @@ import java.io.InterruptedIOException
  * needs none of the source's headers, and separate HLS audio and subtitles are joined into one playlist.
  */
 object HlsMuxer {
-    // Only for subtitle files handed to the player on their own. The playlist is timed by timestamps instead
-    private const val SIDECAR_SHIFT_MS = -1000L
-
     private const val MAX_TIMELINES = 30
     private const val PTS_SEARCH_BYTES = 256 * 1024L
     private const val PLAYLIST_TYPE = "application/vnd.apple.mpegurl"
@@ -51,8 +48,7 @@ object HlsMuxer {
             val ext = track.url.substringBefore('?').substringAfterLast('.').lowercase()
                 .takeIf { it in setOf("ass", "ssa", "srt", "vtt") } ?: "vtt"
             val local = if (text != null) {
-                val moved = HlsText.shift(text, SIDECAR_SHIFT_MS)
-                CastProxy.registerContent(moved, "text/plain; charset=utf-8", "sub.$ext")
+                CastProxy.registerContent(text, "text/plain; charset=utf-8", "sub.$ext")
             } else {
                 CastProxy.register(track.url, headers, "sub.$ext")
             }
