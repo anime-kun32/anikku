@@ -201,7 +201,7 @@ class ExternalIntents {
     private fun withTitleAsFileName(video: Video): Video {
         val url = video.videoUrl
         if (!url.startsWith("http://127.0.0.1:")) return video
-        val name = "${anime.title} - ${episode.name}".replace(Regex("""[/\\?#%\p{Cntrl}]"""), " ").take(120)
+        val name = playerTitle().replace(Regex("""[/\\#%\p{Cntrl}]"""), " ").take(120).trim()
         val extension = url.substringAfterLast('.')
         return video.copy(videoUrl = url.substringBeforeLast('/') + "/" + Uri.encode("$name.$extension"))
     }
@@ -448,6 +448,13 @@ class ExternalIntents {
         }
     }
 
+    // Some players (mpvRx) take a title with ?, & or = for a URL and show the file name instead,
+    // which also breaks their episode lookups such as AniSkip
+    private fun playerTitle(): String = "${anime.title} - ${episode.name}"
+        .replace("&", "and")
+        .replace(Regex("[?=]"), "")
+        .trim()
+
     /**
      * Adds extras and flags to the given [Intent].
      *
@@ -456,7 +463,7 @@ class ExternalIntents {
      */
     private fun addExtrasAndFlags(isSupportedPlayer: Boolean, intent: Intent): Intent {
         return intent.apply {
-            putExtra("title", anime.title + " - " + episode.name)
+            putExtra("title", playerTitle())
             putExtra("position", getLastSecondSeen().toInt())
             putExtra("return_result", true)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
