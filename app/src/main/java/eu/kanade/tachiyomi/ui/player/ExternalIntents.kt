@@ -156,7 +156,7 @@ class ExternalIntents {
             video = video.copyHttpServer(port)
         }
         showProgress(context, 2, "Preparing streams")
-        video = muxForExternalPlayer(context, video)
+        video = withTitleAsFileName(muxForExternalPlayer(context, video))
         showProgress(context, 3, "Opening player")
         // ANK <--
 
@@ -194,6 +194,18 @@ class ExternalIntents {
     }
 
     // ANK -->
+    /**
+     * Some players show the file name in the URL instead of the "title" extra, so name the local
+     * stream after the episode. The proxy only reads the token before it.
+     */
+    private fun withTitleAsFileName(video: Video): Video {
+        val url = video.videoUrl
+        if (!url.startsWith("http://127.0.0.1:")) return video
+        val name = "${anime.title} - ${episode.name}".replace(Regex("""[/\\?#%\p{Cntrl}]"""), " ").take(120)
+        val extension = url.substringAfterLast('.')
+        return video.copy(videoUrl = url.substringBeforeLast('/') + "/" + Uri.encode("$name.$extension"))
+    }
+
     /**
      * External players only take one video URL, so separate audio (and subtitles, for players that
      * ignore the subtitle extras) are combined into one HLS playlist. Falls back to [video] as is.
