@@ -398,6 +398,9 @@ object PlayerSettingsPlayerScreen : SearchableSettings {
             packageNames.zip(packageNamesReadable)
                 .toMap()
 
+        val subDelayPref = playerPreferences.externalSubtitleDelay()
+        val subDelay by subDelayPref.collectAsState()
+
         return Preference.PreferenceGroup(
             title = stringResource(AYMR.strings.pref_category_external_player),
             preferenceItems = persistentListOf(
@@ -409,6 +412,14 @@ object PlayerSettingsPlayerScreen : SearchableSettings {
                     preference = externalPlayerPreference,
                     entries = (mapOf("" to "None") + packageNamesMap).toPersistentMap(),
                     title = stringResource(AYMR.strings.pref_external_player_preference),
+                ),
+                Preference.PreferenceItem.SliderPreference(
+                    value = subDelay,
+                    valueRange = -50..50,
+                    steps = 99,
+                    title = "External subtitle delay (separate audio)",
+                    valueString = (if (subDelay > 0) "+" else "") + "${subDelay / 10.0} s",
+                    onValueChanged = { subDelayPref.set(it) },
                 ),
             ),
         )

@@ -229,6 +229,7 @@ class ExternalIntents {
                         warnings += it
                         showMuxFailure(context, warnings.joinToString("\n"), "Problems with some tracks")
                     },
+                    subtitleDelayMs = playerPreferences.externalSubtitleDelay().get() * 100L,
                 )
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e) { "Failed to mux streams for the external player" }

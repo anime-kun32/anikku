@@ -30,6 +30,7 @@ object HlsMuxer {
         embedSubtitles: Boolean,
         onStep: (String) -> Unit = {},
         onWarning: (String) -> Unit = {},
+        subtitleDelayMs: Long = 0,
     ): Video {
         onStep("Loading video playlist")
         val (playlist, finalUrl) = fetch(client, video.videoUrl, headers, "Video")
@@ -37,7 +38,10 @@ object HlsMuxer {
         // Fetched once, for both the sidecar files and the playlist
         val sources = video.subtitleTracks.map { track ->
             try {
-                track to download(client, track.url, headers)
+                val text = download(client, track.url, headers)
+                // Only streams that bring their own audio have needed this
+                val delay = if (video.audioTracks.isEmpty()) 0 else subtitleDelayMs
+                track to if (delay == 0L) text else HlsText.shift(text, delay)
             } catch (e: IOException) {
                 onWarning("Subtitle ${track.lang} failed: ${e.message}")
                 track to null

@@ -89,6 +89,9 @@ class PlayerPreferences(
         "pref_always_use_external_player",
         false,
     )
+    // In tenths of a second
+    fun externalSubtitleDelay() = preferenceStore.getInt("pref_external_subtitle_delay", 10)
+
     fun externalPlayerPreference() = preferenceStore.getString("external_player_preference", "")
 
     // Non-preferences
